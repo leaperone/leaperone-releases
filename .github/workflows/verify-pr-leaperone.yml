@@ -1,6 +1,6 @@
 name: Verify PR LEAPERone
 run-name: >-
-  🔎 PR Check LEAPERone · #${{ github.event.client_payload.pr_number || inputs.pr }} [pr-check][req=${{ github.event.client_payload.request_id || github.run_id }}]
+  🔎 PR Check LEAPERone · #${{ github.event.client_payload.pr_number || inputs.pr }} [pr-check][req=${{ inputs.request_id || github.event.client_payload.request_id || github.run_id }}]
 
 # Pull request CI for the private leaperone/LEAPERone repository. GitHub-hosted runners
 # are unavailable to the private repository, so its thin `verify-pr.yml` dispatches here.
@@ -16,6 +16,12 @@ on:
       pr:
         description: 'Pull request number to verify'
         required: true
+      source_sha:
+        description: 'Pull request head SHA seen by the private dispatcher (optional)'
+        required: false
+      request_id:
+        description: 'Private dispatcher request id (optional)'
+        required: false
 
 permissions:
   contents: read
@@ -39,7 +45,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.ACCESS_TOKEN }}
           PR_NUMBER: ${{ github.event.client_payload.pr_number || inputs.pr }}
-          SOURCE_SHA: ${{ github.event.client_payload.source_sha }}
+          SOURCE_SHA: ${{ inputs.source_sha || github.event.client_payload.source_sha }}
         run: |
           set -euo pipefail
           [[ "$PR_NUMBER" =~ ^[0-9]+$ ]] || { echo "ERROR: invalid pull request number" >&2; exit 1; }
