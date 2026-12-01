@@ -45,7 +45,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$PR_NUMBER" =~ ^[0-9]+$ ]] || { echo "ERROR: invalid pull request number" >&2; exit 1; }
-          pr_json="$(gh api "repos/$PRIVATE_REPOSITORY/pulls/$PR_NUMBER")"
+          pr_json="$(gh api "repos/$PRIVATE_REPOSITORY/pulls/$PR_NUMBER")" || { echo "ERROR: ACCESS_TOKEN cannot read the pull request" >&2; exit 1; }
           head_sha="$(jq -r .head.sha <<<"$pr_json")"
           state="$(jq -r .state <<<"$pr_json")"
           [ "$state" = open ] || { echo "ERROR: pull request #$PR_NUMBER is $state" >&2; exit 1; }
@@ -53,7 +53,8 @@ jobs:
             echo "Pull request head moved past $SOURCE_SHA; verifying current head $head_sha"
           fi
           gh api -X POST "repos/$PRIVATE_REPOSITORY/statuses/$head_sha" -f state=pending \
-            -f context="$STATUS_CONTEXT" -f description="Running on leaperone-releases" -f target_url="$RUN_URL" >/dev/null
+            -f context="$STATUS_CONTEXT" -f description="Running on leaperone-releases" -f target_url="$RUN_URL" >/dev/null \
+            || { echo "ERROR: ACCESS_TOKEN cannot write commit statuses" >&2; exit 1; }
           echo "ref=refs/pull/$PR_NUMBER/merge" >> "$GITHUB_OUTPUT"
           echo "sha=$head_sha" >> "$GITHUB_OUTPUT"
 
