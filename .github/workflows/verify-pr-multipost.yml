@@ -1,10 +1,11 @@
 name: Verify PR MultiPost
 run-name: >-
-  🔎 PR Check MultiPost · #${{ github.event.client_payload.pr_number || inputs.pr }} · ${{ github.event.client_payload.message || '' }} [pr-check][src=${{ github.event.client_payload.source_sha || '' }}]
+  🔎 PR Check MultiPost · #${{ github.event.client_payload.pr_number || inputs.pr }} · ${{ github.event.client_payload.message || '' }} [pr-check][req=${{ github.event.client_payload.request_id || github.run_id }}]
 
 # Pull request CI for the private leaperone/MultiPost repository. GitHub-hosted runners
 # are unavailable to the private repository, so its thin `verify-pr.yml` dispatches here.
-# The result is written back as the `CI / leaperone-releases` commit status.
+# The private dispatcher job waits for this run (matched by request id in the run name)
+# and mirrors its conclusion as the pull request check.
 # Logs of this public repository are public: never print secrets or private configuration.
 
 on:
@@ -25,7 +26,6 @@ concurrency:
 
 env:
   PRIVATE_REPOSITORY: leaperone/MultiPost
-  STATUS_CONTEXT: CI / leaperone-releases
 
 jobs:
   prepare:
@@ -33,15 +33,13 @@ jobs:
     timeout-minutes: 5
     outputs:
       ref: ${{ steps.resolve.outputs.ref }}
-      sha: ${{ steps.resolve.outputs.sha }}
     steps:
-      - name: Resolve pull request and mark pending
+      - name: Resolve pull request
         id: resolve
         env:
           GH_TOKEN: ${{ secrets.ACCESS_TOKEN }}
           PR_NUMBER: ${{ github.event.client_payload.pr_number || inputs.pr }}
           SOURCE_SHA: ${{ github.event.client_payload.source_sha }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
           [[ "$PR_NUMBER" =~ ^[0-9]+$ ]] || { echo "ERROR: invalid pull request number" >&2; exit 1; }
@@ -52,11 +50,7 @@ jobs:
           if [ -n "$SOURCE_SHA" ] && [ "$SOURCE_SHA" != "$head_sha" ]; then
             echo "Pull request head moved past $SOURCE_SHA; verifying current head $head_sha"
           fi
-          gh api -X POST "repos/$PRIVATE_REPOSITORY/statuses/$head_sha" -f state=pending \
-            -f context="$STATUS_CONTEXT" -f description="Running on leaperone-releases" -f target_url="$RUN_URL" >/dev/null \
-            || { echo "ERROR: ACCESS_TOKEN cannot write commit statuses" >&2; exit 1; }
           echo "ref=refs/pull/$PR_NUMBER/merge" >> "$GITHUB_OUTPUT"
-          echo "sha=$head_sha" >> "$GITHUB_OUTPUT"
 
   ui-system:
     name: UI system
@@ -114,27 +108,3 @@ jobs:
       - name: Check injector script drift (extension vs packages/injectors)
         run: node packages/injectors/scripts/check-extension-drift.mjs
 
-  report:
-    needs: [prepare, ui-system, injector-drift]
-    if: always() && needs.prepare.result == 'success'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Report result to the private pull request
-        env:
-          GH_TOKEN: ${{ secrets.ACCESS_TOKEN }}
-          SHA: ${{ needs.prepare.outputs.sha }}
-          RESULTS: ${{ join(needs.*.result, ' ') }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          set -euo pipefail
-          state=success; description="All checks passed"
-          case " $RESULTS " in
-            *" cancelled "*) state=error; description="Cancelled (superseded or timed out)" ;;
-          esac
-          case " $RESULTS " in
-            *" failure "*) state=failure; description="Checks failed: $RESULTS" ;;
-          esac
-          gh api -X POST "repos/$PRIVATE_REPOSITORY/statuses/$SHA" -f state="$state" \
-            -f context="$STATUS_CONTEXT" -f description="${description:0:140}" -f target_url="$RUN_URL" >/dev/null
-          echo "Reported $state for $SHA"
