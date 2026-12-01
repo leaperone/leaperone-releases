@@ -1,6 +1,6 @@
 name: Verify PR MultiPost
 run-name: >-
-  🔎 PR Check MultiPost · #${{ github.event.client_payload.pr_number || inputs.pr }} · ${{ github.event.client_payload.message || '' }} [pr-check][req=${{ github.event.client_payload.request_id || github.run_id }}]
+  🔎 PR Check MultiPost · #${{ github.event.client_payload.pr_number || inputs.pr }} [pr-check][req=${{ github.event.client_payload.request_id || github.run_id }}]
 
 # Pull request CI for the private leaperone/MultiPost repository. GitHub-hosted runners
 # are unavailable to the private repository, so its thin `verify-pr.yml` dispatches here.
