@@ -1,0 +1,296 @@
+name: Verify PR LEAPERone
+run-name: >-
+  🔎 PR Check LEAPERone · #${{ github.event.client_payload.pr_number || inputs.pr }} [pr-check][req=${{ github.event.client_payload.request_id || github.run_id }}]
+
+# Pull request CI for the private leaperone/LEAPERone repository. GitHub-hosted runners
+# are unavailable to the private repository, so its thin `verify-pr.yml` dispatches here.
+# The private dispatcher job waits for this run (matched by request id in the run name)
+# and mirrors its conclusion as the pull request check.
+# Logs of this public repository are public: never print secrets or private configuration.
+
+on:
+  repository_dispatch:
+    types: [verify-pr-leaperone]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: 'Pull request number to verify'
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-pr-leaperone-${{ github.event.client_payload.pr_number || inputs.pr }}
+  cancel-in-progress: true
+
+env:
+  PRIVATE_REPOSITORY: leaperone/LEAPERone
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      ref: ${{ steps.resolve.outputs.ref }}
+    steps:
+      - name: Resolve pull request
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.ACCESS_TOKEN }}
+          PR_NUMBER: ${{ github.event.client_payload.pr_number || inputs.pr }}
+          SOURCE_SHA: ${{ github.event.client_payload.source_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$PR_NUMBER" =~ ^[0-9]+$ ]] || { echo "ERROR: invalid pull request number" >&2; exit 1; }
+          pr_json="$(gh api "repos/$PRIVATE_REPOSITORY/pulls/$PR_NUMBER")" || { echo "ERROR: ACCESS_TOKEN cannot read the pull request" >&2; exit 1; }
+          head_sha="$(jq -r .head.sha <<<"$pr_json")"
+          state="$(jq -r .state <<<"$pr_json")"
+          [ "$state" = open ] || { echo "ERROR: pull request #$PR_NUMBER is $state" >&2; exit 1; }
+          if [ -n "$SOURCE_SHA" ] && [ "$SOURCE_SHA" != "$head_sha" ]; then
+            echo "Pull request head moved past $SOURCE_SHA; verifying current head $head_sha"
+          fi
+          echo "ref=refs/pull/$PR_NUMBER/merge" >> "$GITHUB_OUTPUT"
+
+  build-test:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: leaperone/LEAPERone
+          ref: ${{ needs.prepare.outputs.ref }}
+          token: ${{ secrets.ACCESS_TOKEN }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5
+        with:
+          version: 11.5.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22.23.4
+      - name: Install
+        run: pnpm install --frozen-lockfile
+      - name: Build leo / core
+        run: pnpm exec turbo run build --filter=@leaperone/leo
+      - name: Test leo / core
+        run: pnpm exec turbo run test --filter=@leaperone/leo --filter=@leaperone/core
+
+  email-worker:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: leaperone/LEAPERone
+          ref: ${{ needs.prepare.outputs.ref }}
+          token: ${{ secrets.ACCESS_TOKEN }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5
+        with:
+          version: 11.5.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22.23.4
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2
+        with:
+          deno-version: v2.3.3
+      - name: Install
+        run: pnpm install --frozen-lockfile
+      - name: Check and test Email Worker
+        run: |
+          pnpm --filter @leaperone/email-worker check
+          pnpm --filter @leaperone/email-worker test
+      - name: Build Email Worker image
+        run: docker build -f apps/email-worker/Dockerfile -t email-worker:ci .
+
+  www:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: leaperone/LEAPERone
+          ref: ${{ needs.prepare.outputs.ref }}
+          token: ${{ secrets.ACCESS_TOKEN }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5
+        with:
+          version: 11.5.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22.23.4
+      - name: Install
+        run: pnpm install --frozen-lockfile
+      - name: Check / typecheck / test www
+        run: |
+          pnpm check:www
+          pnpm typecheck:www
+          pnpm test:www
+      - name: Build www
+        run: pnpm build:www
+      - name: Smoke production www
+        run: |
+          pnpm --filter @leaperone/www exec next start -H 127.0.0.1 --port 3001 > /tmp/www.log 2>&1 &
+          www_pid=$!
+          trap 'kill "$www_pid"' EXIT
+          for attempt in $(seq 1 60); do
+            if curl --fail --silent http://127.0.0.1:3001/api/health > /dev/null; then
+              break
+            fi
+            if [ "$attempt" -eq 60 ]; then
+              cat /tmp/www.log
+              exit 1
+            fi
+            sleep 2
+          done
+          curl --fail --silent http://127.0.0.1:3001/ > /dev/null
+
+  dashboard:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: apps/dashboard
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: leaperone/LEAPERone
+          ref: ${{ needs.prepare.outputs.ref }}
+          token: ${{ secrets.ACCESS_TOKEN }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5
+        with:
+          version: 11.5.0
+          package_json_file: apps/dashboard/package.json
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22.23.4
+      - name: Install dashboard
+        run: pnpm install --frozen-lockfile
+      - name: Test dashboard
+        run: pnpm test
+      - name: Typecheck dashboard
+        run: pnpm check
+      - name: Build dashboard
+        run: pnpm build
+
+  probe:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: leaperone/LEAPERone
+          ref: ${{ needs.prepare.outputs.ref }}
+          token: ${{ secrets.ACCESS_TOKEN }}
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.27.3'
+      - name: Test probe
+        working-directory: apps/probe
+        run: go test -race ./...
+
+  slim-api:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: leaperone_test
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres -d leaperone_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: leaperone/LEAPERone
+          ref: ${{ needs.prepare.outputs.ref }}
+          token: ${{ secrets.ACCESS_TOKEN }}
+          persist-credentials: false
+      - name: Set test database URL
+        run: echo "DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/leaperone_test?sslmode=disable" >> "$GITHUB_ENV"
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5
+        with:
+          version: 11.5.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22.23.4
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2
+        with:
+          deno-version: v2.x
+      - name: Install
+        run: pnpm install --frozen-lockfile
+      - name: Migrate test database
+        run: >-
+          docker run --rm --network host
+          -v "$PWD/packages/db/atlas:/schema:ro"
+          arigaio/atlas:1.2.3-community@sha256:d43f072e79dd98554b890fb56d159b14c0a4ccdb8609296da16402d015483cfa
+          migrate apply --dir file:///schema/migrations --url "$DATABASE_URL"
+      - name: Check control-plane / db packages
+        run: |
+          pnpm --filter @leaperone/control-plane check
+          pnpm --filter @leaperone/control-plane test
+          pnpm --filter @leaperone/db check
+      - name: Check architecture boundaries
+        run: pnpm check:architecture
+      - name: Deno check slim API
+        working-directory: apps/api
+        run: deno check --config deno.json main.ts
+      - name: Enforce retired product surfaces stay gone
+        run: |
+          test ! -e apps/web
+          test ! -e apps/cli
+          test ! -e apps/web-portal-cn
+          if grep -En 'apps/web/|@leaperone/web([^[:alnum:]_-]|$)|leaperone-web([^[:alnum:]_-]|$)|web-latest' \
+            package.json .preflight.toml docker/docker-compose-build.yml 2>/dev/null; then
+            echo "Legacy apps/web build references must not be reintroduced" >&2
+            exit 1
+          fi
+
+  atlas:
+    needs: prepare
+    name: Atlas migration gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: atlas_local
+        ports: ["5432/tcp"]
+        options: >-
+          --health-cmd "pg_isready -U postgres -d atlas_local"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      ATLAS_IMAGE: arigaio/atlas:1.2.3-community@sha256:d43f072e79dd98554b890fb56d159b14c0a4ccdb8609296da16402d015483cfa
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: leaperone/LEAPERone
+          ref: ${{ needs.prepare.outputs.ref }}
+          token: ${{ secrets.ACCESS_TOKEN }}
+          persist-credentials: false
+      - name: Validate migration checksums
+        run: docker run --rm -v "$PWD/packages/db/atlas:/schema:ro" "$ATLAS_IMAGE" migrate validate --dir file:///schema/migrations
+      - name: Lint and apply migrations on disposable PostgreSQL
+        env:
+          ATLAS_LOCAL_URL: postgres://postgres:postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/atlas_local?sslmode=disable&search_path=public
+        run: |
+          docker run --rm --network host -v "$PWD/packages/db/atlas:/schema:ro" "$ATLAS_IMAGE" migrate lint --latest=1 --dir file:///schema/migrations --dev-url "$ATLAS_LOCAL_URL"
+          docker run --rm --network host -v "$PWD/packages/db/atlas:/schema:ro" "$ATLAS_IMAGE" migrate apply --dir file:///schema/migrations --url "$ATLAS_LOCAL_URL"
+

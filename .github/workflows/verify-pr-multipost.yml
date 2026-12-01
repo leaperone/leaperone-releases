@@ -1,6 +1,12 @@
 name: Verify PR MultiPost
 run-name: >-
-  🔎 PR Check MultiPost · ${{ github.event.client_payload.message || '' }} · @${{ github.event.client_payload.author || github.actor }} [pr-check][src=${{ github.event.client_payload.source_sha || github.sha }}]
+  🔎 PR Check MultiPost · #${{ github.event.client_payload.pr_number || inputs.pr }} [pr-check][req=${{ github.event.client_payload.request_id || github.run_id }}]
+
+# Pull request CI for the private leaperone/MultiPost repository. GitHub-hosted runners
+# are unavailable to the private repository, so its thin `verify-pr.yml` dispatches here.
+# The private dispatcher job waits for this run (matched by request id in the run name)
+# and mirrors its conclusion as the pull request check.
+# Logs of this public repository are public: never print secrets or private configuration.
 
 on:
   repository_dispatch:
@@ -9,117 +15,96 @@ on:
     inputs:
       pr:
         description: 'Pull request number to verify'
-        required: false
-      ref:
-        description: 'Ref to verify (for example refs/pull/123/merge or 123/merge)'
-        required: false
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-pr-multipost-${{ github.event.client_payload.pr_number || inputs.pr }}
+  cancel-in-progress: true
+
+env:
+  PRIVATE_REPOSITORY: leaperone/MultiPost
 
 jobs:
   prepare:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       ref: ${{ steps.resolve.outputs.ref }}
-      pr_number: ${{ steps.resolve.outputs.pr_number }}
     steps:
-      - name: Resolve PR ref
+      - name: Resolve pull request
         id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.ACCESS_TOKEN }}
+          PR_NUMBER: ${{ github.event.client_payload.pr_number || inputs.pr }}
+          SOURCE_SHA: ${{ github.event.client_payload.source_sha }}
         run: |
-          PR_INPUT="${{ inputs.pr || github.event.client_payload.pr || github.event.client_payload.pr_number }}"
-          REF="${{ inputs.ref || github.event.client_payload.ref }}"
-          PR_NUMBER=""
-
-          if [ -n "$PR_INPUT" ]; then
-            if [[ ! "$PR_INPUT" =~ ^[0-9]+$ ]]; then
-              echo "ERROR: pr must be a pull request number, got: $PR_INPUT" >&2
-              exit 1
-            fi
-            PR_NUMBER="$PR_INPUT"
-            RESOLVED_REF="refs/pull/${PR_NUMBER}/merge"
-            echo "使用 PR #${PR_NUMBER} 的 merge ref"
-          elif [[ "$REF" =~ ^refs/pull/([0-9]+)/merge$ ]]; then
-            PR_NUMBER="${BASH_REMATCH[1]}"
-            RESOLVED_REF="$REF"
-            echo "检测到 PR merge ref: $REF"
-          elif [[ "$REF" =~ ^([0-9]+)/merge$ ]]; then
-            PR_NUMBER="${BASH_REMATCH[1]}"
-            RESOLVED_REF="refs/pull/${PR_NUMBER}/merge"
-            echo "检测到 PR merge ref，使用 PR #${PR_NUMBER} 的 merge ref"
-          elif [[ "$REF" == *"/merge"* ]]; then
-            PR_NUMBER=$(printf '%s' "$REF" | grep -oE '[0-9]+' | head -1)
-            if [ -z "$PR_NUMBER" ]; then
-              echo "ERROR: could not extract PR number from ref: $REF" >&2
-              exit 1
-            fi
-            RESOLVED_REF="refs/pull/${PR_NUMBER}/merge"
-            echo "检测到 merge ref，使用 PR #${PR_NUMBER} 的 merge ref"
-          elif [ -n "$REF" ]; then
-            if [[ "$REF" == "main" || "$REF" == "refs/heads/main" || "$REF" =~ ^(web-|worker-)?v[0-9]+\.[0-9]+\.[0-9]+ || "$REF" =~ ^refs/tags/ ]]; then
-              echo "ERROR: verify-pr-multipost only verifies non-deploy refs. Got deployable ref: $REF" >&2
-              exit 1
-            fi
-            RESOLVED_REF="$REF"
-            echo "使用指定 ref 做 PR 验证: $REF"
-          else
-            echo "ERROR: provide pr or ref for verify-pr-multipost" >&2
-            exit 1
+          set -euo pipefail
+          [[ "$PR_NUMBER" =~ ^[0-9]+$ ]] || { echo "ERROR: invalid pull request number" >&2; exit 1; }
+          pr_json="$(gh api "repos/$PRIVATE_REPOSITORY/pulls/$PR_NUMBER")" || { echo "ERROR: ACCESS_TOKEN cannot read the pull request" >&2; exit 1; }
+          head_sha="$(jq -r .head.sha <<<"$pr_json")"
+          state="$(jq -r .state <<<"$pr_json")"
+          [ "$state" = open ] || { echo "ERROR: pull request #$PR_NUMBER is $state" >&2; exit 1; }
+          if [ -n "$SOURCE_SHA" ] && [ "$SOURCE_SHA" != "$head_sha" ]; then
+            echo "Pull request head moved past $SOURCE_SHA; verifying current head $head_sha"
           fi
+          echo "ref=refs/pull/$PR_NUMBER/merge" >> "$GITHUB_OUTPUT"
 
-          echo "ref=$RESOLVED_REF" >> "$GITHUB_OUTPUT"
-          echo "pr_number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
-
-  verify-pr:
+  ui-system:
+    name: UI system
     needs: prepare
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - name: Checkout code
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          token: ${{ secrets.ACCESS_TOKEN }}
           repository: leaperone/MultiPost
           ref: ${{ needs.prepare.outputs.ref }}
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5
-
-      - name: Setup Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+          token: ${{ secrets.ACCESS_TOKEN }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5
         with:
-          node-version: '20'
-          cache: 'pnpm'
-
-      - name: Setup Deno
-        uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2
+          version: 10.32.1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          deno-version: v2.8.2
+          node-version: '24.22.1'
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: pnpm --filter multipost-web exec fumadocs-mdx
+      - run: pnpm --filter multipost-web generate-routes
+      - run: node scripts/check-ui-system.mjs
+      - run: pnpm exec stylelint apps/web/src/styles/globals.css apps/desktop/src/renderer/src/styles/global.css packages/theme/src/theme.css
+      - run: pnpm exec tsc --noEmit -p apps/web/tsconfig.json
+      - run: pnpm --filter multipost-desktop typecheck:renderer
+      - run: pnpm --filter multipost-web test:poster
+      - run: pnpm --filter multipost-web test:article-draft
+      - run: pnpm --filter multipost-web test:agent-composer
+      - run: pnpm --filter multipost-web test:desktop-auth
+      - run: pnpm --filter multipost-web test:email-otp
+      - run: pnpm --filter multipost-desktop test:api-scope
+      - run: pnpm --filter multipost-desktop test:overlay-toasts
 
-      - name: Setup Atlas
-        run: |
-          curl -fsSL https://release.ariga.io/atlas/atlas-community-linux-amd64-v1.2.2 -o /tmp/atlas
-          printf '%s  %s\n' 'a38e34e886cd0b9d2d625fe0046fed107785b1562bd2d07dbd96fadfc57dec62' /tmp/atlas | sha256sum -c -
-          chmod +x /tmp/atlas
-          sudo mv /tmp/atlas /usr/local/bin/atlas
-
+  injector-drift:
+    name: Injector drift
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: leaperone/MultiPost
+          ref: ${{ needs.prepare.outputs.ref }}
+          token: ${{ secrets.ACCESS_TOKEN }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5
+        with:
+          version: 10.32.1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24.22.1'
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+      - name: Check injector script drift (extension vs packages/injectors)
+        run: node packages/injectors/scripts/check-extension-drift.mjs
 
-      - name: Generate route tree
-        run: pnpm --filter multipost-web generate-routes
-
-      - name: Typecheck
-        run: pnpm --filter multipost-web exec tsc --noEmit
-
-      - name: Lint
-        run: pnpm lint
-
-      - name: Build Atlas source
-        run: pnpm db:build:source
-
-      - name: Atlas migrate lint
-        run: atlas migrate lint --env local --config file://db/atlas/atlas.hcl --latest=1
-
-      - name: Atlas no-DML lint
-        run: pnpm db:lint:no-dml
-
-      - name: Backend Deno check
-        working-directory: apps/backend
-        run: deno check main.ts
