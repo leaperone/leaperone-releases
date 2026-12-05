@@ -174,6 +174,7 @@ if ! keys="$(manifest_keys .env.dashboard)"; then
 fi
 while IFS= read -r key; do
   [ -z "$key" ] && continue
+  # HMZF_* keys are retired and only tolerated until removed from existing .env.dashboard files.
   case "$key" in
     DATABASE_URL|BETTER_AUTH_SECRET|BETTER_AUTH_URL|BASE_URL|AUTH_COOKIE_DOMAIN|BETTER_AUTH_TRUSTED_ORIGINS|PASSKEY_ORIGINS|API_URL|GITHUB_CLIENT_ID|GITHUB_CLIENT_SECRET|GOOGLE_CLIENT_ID|GOOGLE_CLIENT_SECRET|STRIPE_SECRET_KEY|PAYMENT_WEBHOOK_BASE_URL|ALIPAY_APP_ID|ALIPAY_APP_PRIVATE_KEY|ALIPAY_PUBLIC_KEY|ALIPAY_SIGN_MODE|ALIPAY_APP_CERT_PATH|ALIPAY_PUBLIC_CERT_PATH|ALIPAY_ROOT_CERT_PATH|HMZF_ENABLED|HMZF_GATEWAY_URL|HMZF_MCH_NO|HMZF_APP_ID|HMZF_APP_KEY|NEXT_PUBLIC_POSTHOG_KEY|NEXT_PUBLIC_POSTHOG_HOST|NEXT_PUBLIC_GOOGLE_ANALYTICS_ID|NEXT_PUBLIC_SENTRY_DSN|NEXT_PUBLIC_SENTRY_TRACES_SAMPLE_RATE|SENTRY_DSN|SENTRY_TRACES_SAMPLE_RATE|SENTRY_ORG|SENTRY_PROJECT|SENTRY_URL|SENTRY_RELEASE|TICKET_NOTIFY_TELEGRAM_BOT_TOKEN|TICKET_NOTIFY_TELEGRAM_CHAT_ID|TICKET_NOTIFY_TELEGRAM_TOPIC_ID|TICKET_NOTIFY_ADMIN_BASE_URL)
       ;;
@@ -217,23 +218,6 @@ assert_cert_path ALIPAY_ROOT_CERT_PATH "$cert_required"
 if [ "$alipay_sign_mode" = "key" ]; then
   require_value .env.dashboard ALIPAY_PUBLIC_KEY
 fi
-
-if ! hmzf_enabled="$(dotenv_value .env.dashboard HMZF_ENABLED)"; then
-  fail ".env.dashboard requires HMZF_ENABLED=true or false"
-fi
-case "$hmzf_enabled" in
-  true)
-    require_value .env.dashboard HMZF_GATEWAY_URL
-    require_value .env.dashboard HMZF_MCH_NO
-    require_value .env.dashboard HMZF_APP_ID
-    require_value .env.dashboard HMZF_APP_KEY
-    ;;
-  false)
-    ;;
-  *)
-    fail "HMZF_ENABLED must be exactly true or false"
-    ;;
-esac
 
 docker network inspect leaperone-prod >/dev/null 2>&1 || fail "Docker network leaperone-prod is missing"
 
