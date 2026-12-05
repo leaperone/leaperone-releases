@@ -40,5 +40,14 @@ printf '%s\n' "$changed_workflows" | xargs actionlint \
   -ignore '.*shellcheck reported issue in this script: SC2129:.*' \
   -ignore '.*shellcheck reported issue in this script: SC2269:.*' '''
 
+[[scope]]
+prefix = "compose/"
+name = "Compose deploy scripts"
+check = '''set -euo pipefail
+{ grep '^compose/.*\.sh$' "$PREFLIGHT_DIR/changed-files" || true; } | while IFS= read -r changed_script; do
+  if [ -f "$changed_script" ]; then bash -n "$changed_script"; fi
+done'''
+build = ""
+
 [report]
 language = "zh"
