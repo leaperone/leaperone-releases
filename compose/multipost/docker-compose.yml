@@ -15,6 +15,9 @@ services:
     environment:
       MODE: ${MODE:-production}
       PORT: ${BACKEND_PORT:-9000}
+      SENTRY_DSN: https://b84da5a968832637a6c1f1d67eb45421@sentry.leaper.one/26
+      SENTRY_ENVIRONMENT: ${DEPLOY_ENV:-production}
+      SENTRY_RELEASE: multipost-backend@${IMAGE_SOURCE_SHA:-unknown}
     networks:
       leaperone-prod:
         aliases:

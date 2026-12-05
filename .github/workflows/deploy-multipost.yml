@@ -451,4 +451,5 @@ jobs:
       env: production
       components: ${{ needs.resolve-context.outputs.components }}
       component_digests: ${{ needs.build-and-push.outputs.component_digests }}
+      image_source_sha: ${{ needs.build-and-push.outputs.source_sha }}
     secrets: inherit
