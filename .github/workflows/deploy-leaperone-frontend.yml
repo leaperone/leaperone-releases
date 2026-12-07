@@ -443,7 +443,8 @@ jobs:
       spool_username: ${{ secrets.DE_APP_USERNAME }}
       spool_ssh_key: ${{ secrets.DE_APP_SSH_KEY }}
       spool_root: ${{ secrets.SOURCEMAP_SPOOL_ROOT }}
-      sentry_auth_token: ${{ secrets.SENTRY_AUTH_TOKEN }}
+      # Org token whose embedded URL is the public Sentry origin (the DE upload runner cannot reach the LAN URL).
+      sentry_auth_token: ${{ secrets.SENTRY_UPLOAD_AUTH_TOKEN }}
       sentry_internal_url: ${{ secrets.SENTRY_INTERNAL_URL }}
 
   deploy-de:
