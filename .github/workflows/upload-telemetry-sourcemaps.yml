@@ -32,7 +32,7 @@ on:
 
 jobs:
   upload:
-    runs-on: [self-hosted, Linux, X64, pve]
+    runs-on: de-upload
     timeout-minutes: 240
     steps:
       - name: Checkout release automation
@@ -74,7 +74,7 @@ jobs:
         env:
           SOURCE_MAP_DIR: ${{ runner.temp }}/telemetry-sourcemaps-${{ github.run_id }}-${{ github.run_attempt }}/files
           SENTRY_AUTH_TOKEN: ${{ secrets.sentry_auth_token }}
-          SENTRY_URL: ${{ secrets.sentry_internal_url }}
+          SENTRY_URL: https://sentry.leaper.one
           SENTRY_ORG: leaperone
           SENTRY_PROJECT: ${{ inputs.sentry_project }}
           SENTRY_RELEASE: ${{ inputs.sentry_release }}

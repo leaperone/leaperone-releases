@@ -3,7 +3,7 @@
 Treat committed files, branches, pull requests, workflows, logs and artifacts as public.
 
 - Keep existing public release automation functional. New private product automation belongs in the owning private repository.
-- Production jobs use GitHub-hosted runners. Existing telemetry upload jobs may use the approved PVE runner.
+- Production jobs use GitHub-hosted runners. Telemetry source-map uploads use the approved DE upload runner (`runs-on: de-upload`); PVE runners are reserved for 2SOMEone.
 - 2SOMEone image builds may opt into the approved PVE build runner through a repository variable; the GitHub-hosted path must keep working as the fallback.
 - Read repository and runtime state before making changes. Preserve unrelated work.
 - Infrastructure values and credentials come from GitHub Secrets. Never commit server identifiers, paths, inventories, network topology or operational evidence.
