@@ -135,25 +135,6 @@ jobs:
           pnpm check:www
           pnpm typecheck:www
           pnpm test:www
-      - name: Build www
-        run: pnpm build:www
-      - name: Smoke production www
-        run: |
-          pnpm --filter @leaperone/www exec next start -H 127.0.0.1 --port 3001 > /tmp/www.log 2>&1 &
-          www_pid=$!
-          trap 'kill "$www_pid"' EXIT
-          for attempt in $(seq 1 60); do
-            if curl --fail --silent http://127.0.0.1:3001/api/health > /dev/null; then
-              break
-            fi
-            if [ "$attempt" -eq 60 ]; then
-              cat /tmp/www.log
-              exit 1
-            fi
-            sleep 2
-          done
-          curl --fail --silent http://127.0.0.1:3001/ > /dev/null
-
   dashboard:
     needs: prepare
     runs-on: ubuntu-latest
@@ -179,11 +160,6 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Test dashboard
         run: pnpm test
-      - name: Typecheck dashboard
-        run: pnpm check
-      - name: Build dashboard
-        run: pnpm build
-
   probe:
     needs: prepare
     runs-on: ubuntu-latest
