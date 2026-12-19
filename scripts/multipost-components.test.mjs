@@ -19,17 +19,28 @@ function parseOutputs(text) {
   return outputs;
 }
 
-function resolve(components, ref = 'main') {
+function resolve(components, ref = 'main', options = {}) {
+  const {
+    eventName = 'repository_dispatch',
+    env = 'production',
+    sourceSha = 'a'.repeat(40),
+    requestId = '',
+  } = options;
   const directory = mkdtempSync(path.join(tmpdir(), 'multipost-components-'));
   const output = path.join(directory, 'outputs');
-  const script = resolver
-    .replaceAll('${{ github.event.client_payload.ref }}', ref)
-    .replaceAll('${{ github.event.client_payload.env }}', 'production')
-    .replaceAll('${{ github.event.client_payload.components || github.event.client_payload.build_targets }}', components);
   try {
-    const result = spawnSync('bash', ['-eu', '-c', script], {
+    const result = spawnSync('bash', ['-eu', '-c', resolver], {
       encoding: 'utf8',
-      env: { ...process.env, RAW_SOURCE_SHA: 'a'.repeat(40), GITHUB_OUTPUT: output },
+      env: {
+        ...process.env,
+        EVENT_NAME: eventName,
+        RAW_REF: ref,
+        RAW_ENV: env,
+        RAW_COMPONENTS: components,
+        RAW_SOURCE_SHA: sourceSha,
+        RAW_REQUEST_ID: requestId,
+        GITHUB_OUTPUT: output,
+      },
     });
     return { ...result, outputs: result.status === 0 ? parseOutputs(readFileSync(output, 'utf8')) : {} };
   } finally { rmSync(directory, { recursive: true, force: true }); }
@@ -45,6 +56,9 @@ for (const [selected, ref, web, backend, migrationMode] of [
   ['web', 'web-v1.2.3', true, false, 'verify-only'],
   ['backend', 'web-v1.2.3', false, true, 'apply'],
   ['all', 'refs/tags/web-v9.0.0', true, true, 'apply'],
+  ['', 'backend-v1.2.3', false, true, 'apply'],
+  ['', 'refs/tags/backend-v1.2.3', false, true, 'apply'],
+  ['web,backend', 'backend-v1.2.3', true, true, 'apply'],
 ]) {
   test(`resolve ${selected || 'default'} @ ${ref} selects components and migration_mode=${migrationMode}`, () => {
     const result = resolve(selected, ref);
@@ -55,6 +69,24 @@ for (const [selected, ref, web, backend, migrationMode] of [
     assert.ok(!JSON.stringify(result.outputs).includes('video_stt'));
   });
 }
+test('workflow_dispatch accepts valid ref, components, source_sha, and request_id', () => {
+  const result = resolve('web,backend', 'main', {
+    eventName: 'workflow_dispatch',
+    requestId: 'mp-20261219-abcdef01',
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.outputs.ref, 'main');
+  assert.equal(result.outputs.build_web, 'true');
+  assert.equal(result.outputs.build_backend, 'true');
+  assert.equal(result.outputs.migration_mode, 'apply');
+});
+test('request_id validation accepts ^[A-Za-z0-9-]{1,64}$ and rejects invalid values', () => {
+  assert.equal(resolve('web', 'main', { requestId: 'A'.repeat(64) }).status, 0);
+  assert.notEqual(resolve('web', 'main', { requestId: 'A'.repeat(65) }).status, 0);
+  assert.notEqual(resolve('web', 'main', { requestId: 'bad_id' }).status, 0);
+  assert.notEqual(resolve('web', 'main', { requestId: 'bad id' }).status, 0);
+  assert.notEqual(resolve('web', 'main', { eventName: 'workflow_dispatch', requestId: '' }).status, 0);
+});
 test('a retired worker component cannot silently deploy another service', () => {
   const result = resolve('video-stt-worker');
   assert.notEqual(result.status, 0);
@@ -66,8 +98,27 @@ test('an old worker tag requires an explicit remaining component', () => {
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.outputs.migration_mode, 'apply');
 });
-test('PR merge refs cannot invoke deployment', () => {
+test('PR merge refs and non-release refs cannot invoke deployment', () => {
   assert.notEqual(resolve('web', 'refs/pull/123/merge').status, 0);
+  assert.notEqual(resolve('web', '123/merge').status, 0);
+  assert.notEqual(resolve('web', 'feature/test').status, 0);
+  assert.notEqual(resolve('web', 'refs/tags/not-a-release').status, 0);
+  assert.notEqual(resolve('web', '', { eventName: 'workflow_dispatch', requestId: 'req-1' }).status, 0);
+});
+test('workflow declares workflow_dispatch, req run-name marker, and split concurrency', () => {
+  assert.match(workflow, /^  workflow_dispatch:\n/m);
+  for (const input of ['ref', 'source_sha', 'components', 'request_id']) {
+    assert.match(workflow, new RegExp(`^      ${input}:\\n[\\s\\S]*?^        required: true\\n        type: string$`, 'm'));
+  }
+  const runName = workflow.split('\non:\n')[0];
+  assert.ok(runName.includes('[src=${{ github.event.client_payload.source_sha || inputs.source_sha || github.sha }}]'));
+  assert.ok(runName.includes("[env=${{ github.event.client_payload.env || 'production' }}]"));
+  assert.ok(runName.includes('[req=${{ github.event.client_payload.request_id || inputs.request_id || github.run_id }}]'));
+  assert.ok(!runName.includes('inputs.message'));
+  assert.ok(!runName.includes('inputs.env'));
+  const buildJob = workflow.split('  build-and-push:\n')[1].split('\n  upload-sourcemaps:\n')[0];
+  assert.ok(!buildJob.includes('concurrency:'));
+  assert.ok(buildJob.includes("!contains(github.event.client_payload.message || '', 'noci')"));
 });
 
 const deploy = readFileSync(new URL('../compose/multipost/deploy-bluegreen.sh', import.meta.url), 'utf8');

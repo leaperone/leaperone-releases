@@ -1,10 +1,28 @@
 name: Deploy MultiPost
 run-name: >-
-  🚀 Deploy MultiPost · ${{ github.event.client_payload.env || inputs.env || 'production' }} · ${{ github.event.client_payload.message || inputs.message || '' }} · @${{ github.event.client_payload.author || github.actor }} [src=${{ github.event.client_payload.source_sha || github.sha }}][env=${{ github.event.client_payload.env || inputs.env || 'production' }}]
+  🚀 Deploy MultiPost · ${{ github.event.client_payload.env || 'production' }}${{ github.event.client_payload.message && format(' · {0}', github.event.client_payload.message) || '' }} · @${{ github.event.client_payload.author || github.actor }} [src=${{ github.event.client_payload.source_sha || inputs.source_sha || github.sha }}][env=${{ github.event.client_payload.env || 'production' }}][req=${{ github.event.client_payload.request_id || inputs.request_id || github.run_id }}]
 
 on:
   repository_dispatch:
     types: [deploy-multipost]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch (main) or release tag (web-v*, backend-v*, worker-v*)'
+        required: true
+        type: string
+      source_sha:
+        description: 'Full 40-character lowercase Git commit SHA to deploy'
+        required: true
+        type: string
+      components:
+        description: 'Components to deploy (web, backend, web,backend, or all)'
+        required: true
+        type: string
+      request_id:
+        description: 'Opaque request id for dispatcher correlation'
+        required: true
+        type: string
 
 jobs:
   resolve-context:
@@ -24,16 +42,33 @@ jobs:
       - name: Resolve deploy context
         id: resolve
         env:
-          RAW_SOURCE_SHA: ${{ github.event.client_payload.source_sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          RAW_REF: ${{ github.event.client_payload.ref || inputs.ref }}
+          RAW_ENV: ${{ github.event.client_payload.env || 'production' }}
+          RAW_COMPONENTS: ${{ github.event.client_payload.components || github.event.client_payload.build_targets || inputs.components }}
+          RAW_SOURCE_SHA: ${{ github.event.client_payload.source_sha || inputs.source_sha }}
+          RAW_REQUEST_ID: ${{ github.event.client_payload.request_id || inputs.request_id }}
         run: |
-          REF="${{ github.event.client_payload.ref }}"
-          ENV_INPUT="${{ github.event.client_payload.env }}"
-          COMPONENTS="${{ github.event.client_payload.components || github.event.client_payload.build_targets }}"
+          set -euo pipefail
+          EVENT_NAME="${EVENT_NAME:-}"
+          REF="${RAW_REF:-}"
+          ENV_INPUT="${RAW_ENV:-}"
+          COMPONENTS="${RAW_COMPONENTS:-}"
+          REQUEST_ID="${RAW_REQUEST_ID:-}"
 
-          [[ "$RAW_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || {
-            echo "ERROR: repository_dispatch source_sha must be a full lowercase Git SHA" >&2
+          [[ "${RAW_SOURCE_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "ERROR: source_sha must be a full lowercase Git SHA" >&2
             exit 1
           }
+
+          if [ -n "$REQUEST_ID" ] && ! [[ "$REQUEST_ID" =~ ^[A-Za-z0-9-]{1,64}$ ]]; then
+            echo "ERROR: request_id must match ^[A-Za-z0-9-]{1,64}$" >&2
+            exit 1
+          fi
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -z "$REQUEST_ID" ]; then
+            echo "ERROR: workflow_dispatch requires request_id matching ^[A-Za-z0-9-]{1,64}$" >&2
+            exit 1
+          fi
 
           DEPLOY_ENV="production"
           IS_DEPLOYABLE="true"
@@ -46,6 +81,8 @@ jobs:
             fi
             if [[ "$REF" =~ ^(refs/tags/)?web-v ]]; then
               COMPONENTS="web"
+            elif [[ "$REF" =~ ^(refs/tags/)?backend-v ]]; then
+              COMPONENTS="backend"
             else
               COMPONENTS="web,backend"
             fi
@@ -93,6 +130,10 @@ jobs:
           fi
 
           if [ -z "$REF" ]; then
+            if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+              echo "ERROR: workflow_dispatch requires a deployable ref (main or release tag)" >&2
+              exit 1
+            fi
             RESOLVED_REF="main"
             echo "使用默认分支: main (ref 为空)"
           elif [[ "$REF" == "main" ]] || [[ "$REF" == "refs/heads/main" ]]; then
@@ -101,7 +142,7 @@ jobs:
           elif [[ "$REF" =~ ^([0-9]+)/merge ]] || [[ "$REF" == *"/merge"* ]]; then
             echo "ERROR: deploy-multipost is deploy-only. PR merge refs are handled by verify-pr-multipost. Got ref: $REF" >&2
             exit 1
-          elif [[ "$REF" =~ ^(web-|worker-)?v[0-9]+\.[0-9]+\.[0-9]+ ]] || [[ "$REF" =~ ^refs/tags/ ]]; then
+          elif [[ "$REF" =~ ^(refs/tags/)?(web-|worker-|backend-)?v[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9._-]+)?$ ]]; then
             RESOLVED_REF="$REF"
             echo "检测到 tag: ${REF}，将执行部署"
           else
@@ -109,16 +150,18 @@ jobs:
             exit 1
           fi
 
-          echo "ref=$RESOLVED_REF" >> "$GITHUB_OUTPUT"
-          echo "source_sha=$RAW_SOURCE_SHA" >> "$GITHUB_OUTPUT"
-          echo "pr_number=" >> "$GITHUB_OUTPUT"
-          echo "is_deployable=$IS_DEPLOYABLE" >> "$GITHUB_OUTPUT"
-          echo "deploy_env=$DEPLOY_ENV" >> "$GITHUB_OUTPUT"
-          echo "deploy_de=$DEPLOY_DE" >> "$GITHUB_OUTPUT"
-          echo "components=$COMPONENTS" >> "$GITHUB_OUTPUT"
-          echo "build_web=$BUILD_WEB" >> "$GITHUB_OUTPUT"
-          echo "build_backend=$BUILD_BACKEND" >> "$GITHUB_OUTPUT"
-          echo "migration_mode=$MIGRATION_MODE" >> "$GITHUB_OUTPUT"
+          {
+            echo "ref=$RESOLVED_REF"
+            echo "source_sha=$RAW_SOURCE_SHA"
+            echo "pr_number="
+            echo "is_deployable=$IS_DEPLOYABLE"
+            echo "deploy_env=$DEPLOY_ENV"
+            echo "deploy_de=$DEPLOY_DE"
+            echo "components=$COMPONENTS"
+            echo "build_web=$BUILD_WEB"
+            echo "build_backend=$BUILD_BACKEND"
+            echo "migration_mode=$MIGRATION_MODE"
+          } >> "$GITHUB_OUTPUT"
 
   build-and-push:
     needs: resolve-context
@@ -127,9 +170,6 @@ jobs:
       !contains(github.event.client_payload.message || '', 'noci')
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    concurrency:
-      group: deploy-multipost-production
-      cancel-in-progress: false
     env:
       TARGET_REGISTRY_HOST: ${{ secrets.DE_REGISTRY_HOST || 'registry.cn-hongkong.aliyuncs.com' }}
     outputs:

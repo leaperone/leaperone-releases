@@ -19,7 +19,7 @@ def read(name: str) -> str:
 def job_block(workflow: str, job: str) -> str:
     text = read(workflow)
     match = re.search(
-        rf"(?ms)^  {re.escape(job)}:\n((?:    .*\n|\n)*)?(?=^  [A-Za-z0-9_-]+:|\Z)",
+        rf"(?m)^  {re.escape(job)}:\n(?:(?:    |  #).*(?:\n|\Z)|\n)*(?=^  [A-Za-z0-9_-]+:|\Z)",
         text,
     )
     if not match:
@@ -63,11 +63,14 @@ def main() -> int:
 
         multipost_build = job_block("deploy-multipost.yml", "build-and-push")
         require(multipost_build, "timeout-minutes: 45", "MultiPost build")
-        require(multipost_build, "group: deploy-multipost-production", "MultiPost build concurrency")
+        if "concurrency:" in multipost_build:
+            raise AssertionError("MultiPost build concurrency: build-and-push must not declare concurrency")
         multipost_migrate = job_block("deploy-multipost.yml", "migrate-production")
         require(multipost_migrate, "group: deploy-multipost-production", "MultiPost migration concurrency")
+        require(multipost_migrate, "cancel-in-progress: false", "MultiPost migration cancel-in-progress")
         multipost_deploy = job_block("deploy-multipost.yml", "deploy-de")
         require(multipost_deploy, "group: deploy-multipost-production", "MultiPost deploy concurrency")
+        require(multipost_deploy, "cancel-in-progress: false", "MultiPost deploy cancel-in-progress")
         require(multipost, "source_sha: ${{ steps.resolve.outputs.source_sha }}", "MultiPost source output")
         require(multipost, "ref: ${{ needs.resolve-context.outputs.source_sha }}", "MultiPost immutable build checkout")
         require(multipost, "ref: ${{ needs.build-and-push.outputs.source_sha }}", "MultiPost immutable migration checkout")
