@@ -179,11 +179,26 @@ jobs:
       component_digests: ${{ steps.push.outputs.component_digests }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          token: ${{ secrets.ACCESS_TOKEN }}
-          repository: leaperone/MultiPost
-          ref: ${{ needs.resolve-context.outputs.source_sha }}
+        env:
+          ACCESS_TOKEN: ${{ secrets.ACCESS_TOKEN }}
+          SOURCE_SHA: ${{ needs.resolve-context.outputs.source_sha }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          test -n "$ACCESS_TOKEN" || { echo "ERROR: ACCESS_TOKEN is required" >&2; exit 1; }
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "ERROR: invalid source_sha" >&2; exit 1; }
+          AUTH_B64="$(printf 'x-access-token:%s' "$ACCESS_TOKEN" | base64 | tr -d '\n')"
+          printf '::add-mask::%s\n' "$AUTH_B64"
+          AUTH_HEADER="AUTHORIZATION: basic ${AUTH_B64}"
+          git init -q -b main
+          git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" \
+            fetch -q --no-tags --depth=1 https://github.com/leaperone/MultiPost.git "$SOURCE_SHA"
+          git checkout -q --detach FETCH_HEAD
+          HEAD_SHA="$(git rev-parse HEAD)"
+          if [ "$HEAD_SHA" != "$SOURCE_SHA" ]; then
+            echo "ERROR: checked out $HEAD_SHA, expected $SOURCE_SHA" >&2
+            exit 1
+          fi
 
       - name: Setup docker-compose
         uses: KengoTODA/actions-setup-docker-compose@b09fb2b902df45b91982bc46858188f2a714ee5f # v1
@@ -390,12 +405,27 @@ jobs:
       cancel-in-progress: false
     steps:
       - name: Checkout code
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          token: ${{ secrets.ACCESS_TOKEN }}
-          repository: leaperone/MultiPost
-          ref: ${{ needs.build-and-push.outputs.source_sha }}
-          fetch-depth: 0
+        env:
+          ACCESS_TOKEN: ${{ secrets.ACCESS_TOKEN }}
+          SOURCE_SHA: ${{ needs.build-and-push.outputs.source_sha }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          test -n "$ACCESS_TOKEN" || { echo "ERROR: ACCESS_TOKEN is required" >&2; exit 1; }
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "ERROR: invalid source_sha" >&2; exit 1; }
+          AUTH_B64="$(printf 'x-access-token:%s' "$ACCESS_TOKEN" | base64 | tr -d '\n')"
+          printf '::add-mask::%s\n' "$AUTH_B64"
+          AUTH_HEADER="AUTHORIZATION: basic ${AUTH_B64}"
+          git init -q -b main
+          git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" \
+            fetch -q --no-tags https://github.com/leaperone/MultiPost.git \
+            "$SOURCE_SHA" 'refs/tags/web-v*:refs/tags/web-v*'
+          git checkout -q --detach "$SOURCE_SHA"
+          HEAD_SHA="$(git rev-parse HEAD)"
+          if [ "$HEAD_SHA" != "$SOURCE_SHA" ]; then
+            echo "ERROR: checked out $HEAD_SHA, expected $SOURCE_SHA" >&2
+            exit 1
+          fi
 
       - name: Install Atlas Community
         run: |

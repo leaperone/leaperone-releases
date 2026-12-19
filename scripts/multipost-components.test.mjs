@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -154,4 +154,91 @@ test('web-only releases promote to migration apply when db files changed', () =>
   const applyStep = migrateJob.split('- name: Run database migrations (Atlas)')[1] ?? '';
   assert.ok(applyStep.includes("steps.migration.outputs.mode == 'apply'"));
   assert.ok(applyStep.includes('atlas migrate apply'));
+});
+
+function extractCheckoutScript(jobBlock) {
+  const step = jobBlock.split('      - name: Checkout code\n')[1].split('\n      - name: ')[0];
+  assert.ok(!step.includes('uses: actions/checkout'));
+  assert.ok(step.includes('ACCESS_TOKEN: ${{ secrets.ACCESS_TOKEN }}'));
+  return step.split('        run: |\n')[1]
+    .split('\n').map((line) => line.startsWith('          ') ? line.slice(10) : line).join('\n');
+}
+
+function runGit(cwd, args) {
+  const result = spawnSync('git', args, { cwd, encoding: 'utf8' });
+  assert.equal(result.status, 0, `git ${args.join(' ')} failed: ${result.stderr}`);
+  return result.stdout.trim();
+}
+
+test('private source checkouts stay quiet, keep credentials out of git config, and preserve build/migration needs', () => {
+  const buildJob = workflow.split('  build-and-push:\n')[1].split('\n  upload-sourcemaps:\n')[0];
+  const buildScript = extractCheckoutScript(buildJob);
+  const migrateScript = extractCheckoutScript(migrateJob);
+  assert.ok(buildJob.includes('      - name: Checkout source map transport\n        if: needs.resolve-context.outputs.build_web == \'true\'\n        uses: actions/checkout@'));
+  assert.ok(migrateJob.includes('      - name: Checkout web-only migration guard\n        if: steps.migration.outputs.mode == \'verify-only\'\n        uses: actions/checkout@'));
+
+  const directory = mkdtempSync(path.join(tmpdir(), 'multipost-quiet-checkout-'));
+  try {
+    const upstream = path.join(directory, 'upstream');
+    mkdirSync(path.join(upstream, 'docker'), { recursive: true });
+    mkdirSync(path.join(upstream, 'db'), { recursive: true });
+    runGit(upstream, ['init', '-q', '-b', 'main']);
+    runGit(upstream, ['config', 'user.email', 'test@example.invalid']);
+    runGit(upstream, ['config', 'user.name', 'Test']);
+    writeFileSync(path.join(upstream, 'docker', 'Dockerfile'), 'FROM scratch\n');
+    writeFileSync(path.join(upstream, 'db', 'schema.sql'), 'select 1;\n');
+    runGit(upstream, ['add', '.']);
+    runGit(upstream, ['commit', '-q', '-m', 'PRIVATE_SUBJECT_BASE_DO_NOT_LEAK']);
+    runGit(upstream, ['tag', '-a', 'web-v1.0.0', '-m', 'PRIVATE_TAG_MESSAGE_DO_NOT_LEAK']);
+    runGit(upstream, ['tag', 'backend-v1.0.0']);
+    writeFileSync(path.join(upstream, 'docker', 'app-marker.txt'), 'v2\n');
+    runGit(upstream, ['add', '.']);
+    runGit(upstream, ['commit', '-q', '-m', 'PRIVATE_SUBJECT_HEAD_DO_NOT_LEAK']);
+    const headSha = runGit(upstream, ['rev-parse', 'HEAD']);
+    const token = 'synthetic-private-token';
+    const expectedB64 = Buffer.from(`x-access-token:${token}`).toString('base64');
+
+    for (const [name, script, expectFullHistory] of [
+      ['build-and-push', buildScript, false],
+      ['migrate-production', migrateScript, true],
+    ]) {
+      const workdir = path.join(directory, name);
+      mkdirSync(workdir);
+      const localScript = script.replace('https://github.com/leaperone/MultiPost.git', upstream);
+      assert.notEqual(localScript, script, `${name} must fetch leaperone/MultiPost`);
+      const result = spawnSync('bash', ['-euo', 'pipefail', '-c', localScript], {
+        cwd: workdir,
+        encoding: 'utf8',
+        env: { ...process.env, ACCESS_TOKEN: token, SOURCE_SHA: headSha, GIT_TERMINAL_PROMPT: '0' },
+      });
+      assert.equal(result.status, 0, `${name} failed: ${result.stderr}`);
+      assert.equal(result.stderr, '', `${name} must not write to stderr`);
+      assert.equal(result.stdout, `::add-mask::${expectedB64}\n`, `${name} must not print commit subjects or filenames`);
+      assert.equal(runGit(workdir, ['rev-parse', 'HEAD']), headSha);
+      const gitConfig = readFileSync(path.join(workdir, '.git', 'config'), 'utf8');
+      assert.ok(!gitConfig.includes(token));
+      assert.ok(!gitConfig.includes(expectedB64));
+      assert.ok(!gitConfig.includes('extraheader'));
+      assert.equal(readFileSync(path.join(workdir, 'docker', 'app-marker.txt'), 'utf8'), 'v2\n');
+      if (expectFullHistory) {
+        assert.equal(runGit(workdir, ['describe', '--tags', '--match', 'web-v*', '--abbrev=0', 'HEAD^']), 'web-v1.0.0');
+        assert.equal(runGit(workdir, ['tag', '-l']), 'web-v1.0.0');
+        runGit(workdir, ['diff', '--quiet', 'web-v1.0.0', 'HEAD', '--', 'db']);
+      } else {
+        assert.equal(runGit(workdir, ['rev-list', '--count', 'HEAD']), '1');
+        assert.equal(runGit(workdir, ['tag', '-l']), '');
+      }
+    }
+
+    const emptyTokenWorkdir = path.join(directory, 'empty-token');
+    mkdirSync(emptyTokenWorkdir);
+    const missingToken = spawnSync('bash', ['-euo', 'pipefail', '-c', buildScript], {
+      cwd: emptyTokenWorkdir,
+      encoding: 'utf8',
+      env: { ...process.env, ACCESS_TOKEN: '', SOURCE_SHA: headSha },
+    });
+    assert.notEqual(missingToken.status, 0);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
